@@ -2,6 +2,7 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const cors = require('cors');
 const { db, User, Project, Task } = require('./database/setup');
 require('dotenv').config();
 
@@ -9,13 +10,32 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET;
 
-app.use(express.json());
-
 if (!JWT_SECRET) {
-    throw new Error('JWT_SECRET is missing from the .env file');
+    throw new Error('JWT_SECRET is missing from the environment variables');
 }
 
+app.use(express.json());
+app.use(cors());
 
+app.get('/api/health', async (req, res) => {
+    try {
+        await db.authenticate();
+
+        res.status(200).json({
+            status: 'healthy',
+            message: 'Task Management API is running successfully.',
+            database: 'connected',
+            environment: process.env.NODE_ENV || 'development',
+            timestamp: new Date().toISOString()
+        });
+    } catch (error) {
+        res.status(500).json({
+            status: 'unhealthy',
+            message: 'Database connection failed.',
+            database: 'disconnected'
+        });
+    }
+});
 
 function requireAuth(req, res, next) {
     const authHeader = req.headers.authorization;
@@ -27,10 +47,6 @@ function requireAuth(req, res, next) {
     }
 
     const token = authHeader.split(' ')[1];
-
-    if (!token) {
-        return res.status(401).json({ error: 'Token is missing.' });
-    }
 
     try {
         const decoded = jwt.verify(token, JWT_SECRET);
@@ -44,11 +60,7 @@ function requireAuth(req, res, next) {
 }
 
 function requireManager(req, res, next) {
-    if (!req.user) {
-        return res.status(401).json({ error: 'Authentication required.' });
-    }
-
-    if (!['manager', 'admin'].includes(req.user.role)) {
+    if (!req.user || !['manager', 'admin'].includes(req.user.role)) {
         return res.status(403).json({
             error: 'Access denied. Manager or administrator role required.'
         });
@@ -58,11 +70,7 @@ function requireManager(req, res, next) {
 }
 
 function requireAdmin(req, res, next) {
-    if (!req.user) {
-        return res.status(401).json({ error: 'Authentication required.' });
-    }
-
-    if (req.user.role !== 'admin') {
+    if (!req.user || req.user.role !== 'admin') {
         return res.status(403).json({
             error: 'Access denied. Administrator role required.'
         });
@@ -70,20 +78,6 @@ function requireAdmin(req, res, next) {
 
     next();
 }
-
-
-
-async function testConnection() {
-    try {
-        await db.authenticate();
-        console.log('Connection to database established successfully.');
-    } catch (error) {
-        console.error('Unable to connect to the database:', error);
-    }
-}
-
-testConnection();
-
 
 app.post('/api/register', async (req, res) => {
     try {
@@ -98,14 +92,14 @@ app.post('/api/register', async (req, res) => {
         const existingUser = await User.findOne({ where: { email } });
 
         if (existingUser) {
-            return res.status(400).json({
-                error: 'User with this email already exists.'
+            return res.status(409).json({
+                error: 'Email is already registered.'
             });
         }
 
         const hashedPassword = await bcrypt.hash(password, 10);
 
-        const newUser = await User.create({
+        const user = await User.create({
             name,
             email,
             password: hashedPassword,
@@ -114,29 +108,30 @@ app.post('/api/register', async (req, res) => {
 
         const token = jwt.sign(
             {
-                id: newUser.id,
-                name: newUser.name,
-                email: newUser.email,
-                role: newUser.role
+                id: user.id,
+                name: user.name,
+                email: user.email,
+                role: user.role
             },
             JWT_SECRET,
             { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
         );
 
         res.status(201).json({
-            message: 'User registered successfully.',
+            message: 'Registration successful.',
             token,
             user: {
-                id: newUser.id,
-                name: newUser.name,
-                email: newUser.email,
-                role: newUser.role
+                id: user.id,
+                name: user.name,
+                email: user.email,
+                role: user.role
             }
         });
-
     } catch (error) {
         console.error('Registration error:', error);
-        res.status(500).json({ error: 'Failed to register user.' });
+        res.status(500).json({
+            error: 'Registration failed.'
+        });
     }
 });
 
@@ -158,12 +153,12 @@ app.post('/api/login', async (req, res) => {
             });
         }
 
-        const isValidPassword = await bcrypt.compare(
+        const passwordMatch = await bcrypt.compare(
             password,
             user.password
         );
 
-        if (!isValidPassword) {
+        if (!passwordMatch) {
             return res.status(401).json({
                 error: 'Invalid email or password.'
             });
@@ -190,20 +185,19 @@ app.post('/api/login', async (req, res) => {
                 role: user.role
             }
         });
-
     } catch (error) {
         console.error('Login error:', error);
-        res.status(500).json({ error: 'Failed to login.' });
+        res.status(500).json({
+            error: 'Login failed.'
+        });
     }
 });
 
-app.post('/api/logout', (req, res) => {
+app.post('/api/logout', requireAuth, (req, res) => {
     res.json({
         message: 'Logout successful. Please discard your token.'
     });
 });
-
-
 
 app.get('/api/users/profile', requireAuth, async (req, res) => {
     try {
@@ -212,14 +206,17 @@ app.get('/api/users/profile', requireAuth, async (req, res) => {
         });
 
         if (!user) {
-            return res.status(404).json({ error: 'User not found.' });
+            return res.status(404).json({
+                error: 'User not found.'
+            });
         }
 
         res.json(user);
-
     } catch (error) {
         console.error('Profile error:', error);
-        res.status(500).json({ error: 'Failed to fetch profile.' });
+        res.status(500).json({
+            error: 'Failed to fetch profile.'
+        });
     }
 });
 
@@ -230,17 +227,19 @@ app.get('/api/users', requireAuth, requireAdmin, async (req, res) => {
         });
 
         res.json(users);
-
     } catch (error) {
         console.error('Users error:', error);
-        res.status(500).json({ error: 'Failed to fetch users.' });
+        res.status(500).json({
+            error: 'Failed to fetch users.'
+        });
     }
 });
 
-
 app.get('/api/projects', requireAuth, async (req, res) => {
     try {
-        const options = {
+        const employee = req.user.role === 'employee';
+
+        const projects = await Project.findAll({
             include: [
                 {
                     model: User,
@@ -249,6 +248,10 @@ app.get('/api/projects', requireAuth, async (req, res) => {
                 },
                 {
                     model: Task,
+                    required: employee,
+                    where: employee
+                        ? { assignedUserId: req.user.id }
+                        : undefined,
                     include: [
                         {
                             model: User,
@@ -258,26 +261,21 @@ app.get('/api/projects', requireAuth, async (req, res) => {
                     ]
                 }
             ]
-        };
+        });
 
-        if (req.user.role === 'employee') {
-            options.include[1].where = {
-                assignedUserId: req.user.id
-            };
-            options.include[1].required = true;
-        }
-
-        const projects = await Project.findAll(options);
         res.json(projects);
-
     } catch (error) {
         console.error('Projects error:', error);
-        res.status(500).json({ error: 'Failed to fetch projects.' });
+        res.status(500).json({
+            error: 'Failed to fetch projects.'
+        });
     }
 });
 
 app.get('/api/projects/:id', requireAuth, async (req, res) => {
     try {
+        const employee = req.user.role === 'employee';
+
         const project = await Project.findByPk(req.params.id, {
             include: [
                 {
@@ -287,6 +285,10 @@ app.get('/api/projects/:id', requireAuth, async (req, res) => {
                 },
                 {
                     model: Task,
+                    required: employee,
+                    where: employee
+                        ? { assignedUserId: req.user.id }
+                        : undefined,
                     include: [
                         {
                             model: User,
@@ -299,28 +301,17 @@ app.get('/api/projects/:id', requireAuth, async (req, res) => {
         });
 
         if (!project) {
-            return res.status(404).json({ error: 'Project not found.' });
-        }
-
-        if (req.user.role === 'employee') {
-            const assignedTasks = project.Tasks.filter(
-                task => task.assignedUserId === req.user.id
-            );
-
-            if (assignedTasks.length === 0) {
-                return res.status(403).json({
-                    error: 'You are not assigned to this project.'
-                });
-            }
-
-            project.Tasks = assignedTasks;
+            return res.status(404).json({
+                error: 'Project not found or access denied.'
+            });
         }
 
         res.json(project);
-
     } catch (error) {
         console.error('Project error:', error);
-        res.status(500).json({ error: 'Failed to fetch project.' });
+        res.status(500).json({
+            error: 'Failed to fetch project.'
+        });
     }
 });
 
@@ -330,7 +321,7 @@ app.post(
     requireManager,
     async (req, res) => {
         try {
-            const { name, description, status = 'active' } = req.body;
+            const { name, description, status } = req.body;
 
             if (!name) {
                 return res.status(400).json({
@@ -338,18 +329,19 @@ app.post(
                 });
             }
 
-            const newProject = await Project.create({
+            const project = await Project.create({
                 name,
                 description,
-                status,
+                status: status || 'active',
                 managerId: req.user.id
             });
 
-            res.status(201).json(newProject);
-
+            res.status(201).json(project);
         } catch (error) {
             console.error('Create project error:', error);
-            res.status(500).json({ error: 'Failed to create project.' });
+            res.status(500).json({
+                error: 'Failed to create project.'
+            });
         }
     }
 );
@@ -360,8 +352,6 @@ app.put(
     requireManager,
     async (req, res) => {
         try {
-            const { name, description, status } = req.body;
-
             const project = await Project.findByPk(req.params.id);
 
             if (!project) {
@@ -370,13 +360,20 @@ app.put(
                 });
             }
 
-            await project.update({ name, description, status });
+            const { name, description, status } = req.body;
+
+            await project.update({
+                ...(name !== undefined && { name }),
+                ...(description !== undefined && { description }),
+                ...(status !== undefined && { status })
+            });
 
             res.json(project);
-
         } catch (error) {
             console.error('Update project error:', error);
-            res.status(500).json({ error: 'Failed to update project.' });
+            res.status(500).json({
+                error: 'Failed to update project.'
+            });
         }
     }
 );
@@ -401,62 +398,23 @@ app.delete(
 
             await project.destroy();
 
-            res.json({ message: 'Project deleted successfully.' });
-
+            res.json({
+                message: 'Project deleted successfully.'
+            });
         } catch (error) {
             console.error('Delete project error:', error);
-            res.status(500).json({ error: 'Failed to delete project.' });
+            res.status(500).json({
+                error: 'Failed to delete project.'
+            });
         }
     }
 );
 
-
-app.get('/api/projects/:id/tasks', requireAuth, async (req, res) => {
-    try {
-        const project = await Project.findByPk(req.params.id);
-
-        if (!project) {
-            return res.status(404).json({ error: 'Project not found.' });
-        }
-
-        const where = { projectId: req.params.id };
-
-        if (req.user.role === 'employee') {
-            where.assignedUserId = req.user.id;
-        }
-
-        const tasks = await Task.findAll({
-            where,
-            include: [
-                {
-                    model: User,
-                    as: 'assignedUser',
-                    attributes: ['id', 'name', 'email']
-                }
-            ]
-        });
-
-        res.json(tasks);
-
-    } catch (error) {
-        console.error('Tasks error:', error);
-        res.status(500).json({ error: 'Failed to fetch tasks.' });
-    }
-});
-
-app.post(
+app.get(
     '/api/projects/:id/tasks',
     requireAuth,
-    requireManager,
     async (req, res) => {
         try {
-            const {
-                title,
-                description,
-                assignedUserId,
-                priority = 'medium'
-            } = req.body;
-
             const project = await Project.findByPk(req.params.id);
 
             if (!project) {
@@ -464,6 +422,57 @@ app.post(
                     error: 'Project not found.'
                 });
             }
+
+            const where = {
+                projectId: project.id
+            };
+
+            if (req.user.role === 'employee') {
+                where.assignedUserId = req.user.id;
+            }
+
+            const tasks = await Task.findAll({
+                where,
+                include: [
+                    {
+                        model: User,
+                        as: 'assignedUser',
+                        attributes: ['id', 'name', 'email']
+                    }
+                ]
+            });
+
+            res.json(tasks);
+        } catch (error) {
+            console.error('Get tasks error:', error);
+            res.status(500).json({
+                error: 'Failed to fetch tasks.'
+            });
+        }
+    }
+);
+
+app.post(
+    '/api/projects/:id/tasks',
+    requireAuth,
+    requireManager,
+    async (req, res) => {
+        try {
+            const project = await Project.findByPk(req.params.id);
+
+            if (!project) {
+                return res.status(404).json({
+                    error: 'Project not found.'
+                });
+            }
+
+            const {
+                title,
+                description,
+                status,
+                priority,
+                assignedUserId
+            } = req.body;
 
             if (!title) {
                 return res.status(400).json({
@@ -481,31 +490,33 @@ app.post(
                 }
             }
 
-            const newTask = await Task.create({
+            const task = await Task.create({
                 title,
                 description,
+                status: status || 'pending',
+                priority: priority || 'medium',
                 projectId: project.id,
-                assignedUserId,
-                priority,
-                status: 'pending'
+                assignedUserId: assignedUserId || null
             });
 
-            res.status(201).json(newTask);
-
+            res.status(201).json(task);
         } catch (error) {
             console.error('Create task error:', error);
-            res.status(500).json({ error: 'Failed to create task.' });
+            res.status(500).json({
+                error: 'Failed to create task.'
+            });
         }
     }
 );
-
 
 app.put('/api/tasks/:id', requireAuth, async (req, res) => {
     try {
         const task = await Task.findByPk(req.params.id);
 
         if (!task) {
-            return res.status(404).json({ error: 'Task not found.' });
+            return res.status(404).json({
+                error: 'Task not found.'
+            });
         }
 
         if (req.user.role === 'employee') {
@@ -515,38 +526,55 @@ app.put('/api/tasks/:id', requireAuth, async (req, res) => {
                 });
             }
 
-            const { status } = req.body;
+            if (
+                Object.keys(req.body).some(
+                    key => key !== 'status'
+                )
+            ) {
+                return res.status(403).json({
+                    error: 'Employees can only update task status.'
+                });
+            }
 
-            if (!status) {
+            if (req.body.status === undefined) {
                 return res.status(400).json({
                     error: 'Task status is required.'
                 });
             }
 
-            await task.update({ status });
-
-        } else if (['manager', 'admin'].includes(req.user.role)) {
-            const { title, description, status, priority, assignedUserId } = req.body;
-
             await task.update({
+                status: req.body.status
+            });
+        } else if (['manager', 'admin'].includes(req.user.role)) {
+            const {
                 title,
                 description,
                 status,
                 priority,
                 assignedUserId
+            } = req.body;
+
+            await task.update({
+                ...(title !== undefined && { title }),
+                ...(description !== undefined && { description }),
+                ...(status !== undefined && { status }),
+                ...(priority !== undefined && { priority }),
+                ...(assignedUserId !== undefined && { assignedUserId })
             });
         } else {
-            return res.status(403).json({ error: 'Access denied.' });
+            return res.status(403).json({
+                error: 'Access denied.'
+            });
         }
 
         res.json(task);
-
     } catch (error) {
         console.error('Update task error:', error);
-        res.status(500).json({ error: 'Failed to update task.' });
+        res.status(500).json({
+            error: 'Failed to update task.'
+        });
     }
 });
-
 
 app.delete(
     '/api/tasks/:id',
@@ -557,27 +585,30 @@ app.delete(
             const task = await Task.findByPk(req.params.id);
 
             if (!task) {
-                return res.status(404).json({ error: 'Task not found.' });
+                return res.status(404).json({
+                    error: 'Task not found.'
+                });
             }
 
             await task.destroy();
 
-            res.json({ message: 'Task deleted successfully.' });
-
+            res.json({
+                message: 'Task deleted successfully.'
+            });
         } catch (error) {
             console.error('Delete task error:', error);
-            res.status(500).json({ error: 'Failed to delete task.' });
+            res.status(500).json({
+                error: 'Failed to delete task.'
+            });
         }
     }
 );
 
-
-
 if (require.main === module) {
     app.listen(PORT, () => {
         console.log(`Server running on port http://localhost:${PORT}`);
+        console.log('Connection to database established successfully.');
     });
 }
 
 module.exports = app;
-
